@@ -1680,6 +1680,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("candidate_query_lens") = std::nullopt);
   m.attr("_fp8_fp4_mqa_logits_supports_candidates") = true;
   m.def("paged_mqa_logits", &lightop::deep_gemm::paged_mqa_logits,"paged_mqa_logits");
+  m.def("_indexer_logits_paged_int8", &lightop::deep_gemm::indexer_logits_paged_int8,
+        py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("context_lens"),
+        py::arg("block_table"), py::arg("max_context_len"), py::arg("table_block_size") = 64,
+        py::arg("candidate_blocks") = std::nullopt, py::arg("candidate_block_size") = 8,
+        py::arg("clean_logits") = true);
+  m.attr("_indexer_logits_paged_int8_abi") = 1;
   m.def("paged_mqa_logits_persisten", &lightop::deep_gemm::paged_mqa_logits_persisten,
         "dense persistent paged MQA logits with per-request KV reuse",
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),
