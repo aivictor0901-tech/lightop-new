@@ -16,6 +16,7 @@ from ..dsv4_prefill import (
 )
 from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
 from .mqa import (
+    dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
@@ -81,6 +82,7 @@ from .rope import (
 )
 
 __all__ = [
+    "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
