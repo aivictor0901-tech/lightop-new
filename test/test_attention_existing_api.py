@@ -88,6 +88,7 @@ ADDITIONAL_ATTENTION_APIS = [
 DIRECT_INT8_INDEXER_APIS = [
     "dsv41_indexer_rope_int8",
     "dsv41_gather_index_k_int8",
+    "sparse_paged_mqa_logits",
 ]
 
 
