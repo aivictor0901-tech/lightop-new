@@ -8,7 +8,7 @@ from functools import lru_cache
 
 import torch
 from .. import op
-from ..kvcache.native import dsv41_gather_index_k_int8
+from ..kvcache.native import dsv41_gather_index_k_int8, dsv41_gather_index_k_fp8
 
 from ..gemmopt import (
     fp8_fp4_mqa_logits,
@@ -320,6 +320,8 @@ def dsv41_pair_partners(kv, score, req, pos, pad, state, ring_size):
 __all__ = [
     "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",
+    "dsv41_indexer_rope_fp8",
+    "dsv41_gather_index_k_fp8",
     "sparse_paged_mqa_logits",
     "fp8_fp4_mqa_logits",
     "get_paged_mqa_logits_metadata",
@@ -453,28 +455,36 @@ def _prefill_sparse_query_lanes(q):
 
 
 def prepare_prefill_sparse_query(q, raw_weights, freqs_cis, positions, rope_dim,
-                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4, native_int8=False):
-    """Native RoPE/FP4 packing, BF16 weight scaling and per-row metadata."""
+                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4, native_int8=False, native_fp8=False):
+    """RoPE, query packing, BF16-rounded weights and per-row metadata.
+
+    The default uses MXFP4. ``native_int8`` or gfx938 ``native_fp8`` selects
+    one per-head FP32-scale representation and absorbs its scale into weights.
+    """
     if not supports_prefill_sparse_fusion(q):
         raise ValueError("native sparse fusion requires gfx92a, gfx936 or gfx938")
     if query_tile is not None and query_tile not in (1, 2, 4, 8, 16, 32):
         raise ValueError("query_tile must be a power of two <=32")
-    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
+    if native_int8 and native_fp8:
+        raise ValueError("select only one native 8-bit query type")
+    return tuple((op if native_int8 or native_fp8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True,
         None, None, None, 0, 64, None, _prefill_sparse_query_lanes(q),
-        *([True] if native_int8 else [])))
+        *([False, True] if native_fp8 else [True] if native_int8 else [])))
 
 
 def _prepare_prefill_sparse_request(q, raw_weights, freqs_cis, positions, rope_dim,
                                    weight_scale, compress_ratio, width, source,
-                                   req_to_token, request_id, context_len, page_size, row_flags=None, native_int8=False):
+                                   req_to_token, request_id, context_len, page_size, row_flags=None, native_int8=False, native_fp8=False):
     """Native combined Q/weights/row/candidate/page preparation for H=32."""
-    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
+    if native_int8 and native_fp8:
+        raise ValueError("select only one native 8-bit query type")
+    return tuple((op if native_int8 or native_fp8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True, source,
         req_to_token, request_id, context_len, page_size, row_flags,
-        _prefill_sparse_query_lanes(q), *([True] if native_int8 else [])))
+        _prefill_sparse_query_lanes(q), *([False, True] if native_fp8 else [True] if native_int8 else [])))
 
 
 def prepare_prefill_sparse_candidates(source, width, req_to_token, request_id,
@@ -521,6 +531,7 @@ def prefill_sparse_mqa_fused(
     budget_bytes=1 << 30,
     combine_preparation=True,
     native_int8=False,
+    native_fp8=False,
 ):
     """Paged sparse consumer after the two unchanged projection GEMMs.
 
@@ -532,12 +543,17 @@ def prefill_sparse_mqa_fused(
     rows/frequencies; this API does not copy device values to the host.
     With native_int8=True, Q is quantized once to INT8, Q scales are absorbed
     into weights, and the native INT8 scorer reads the 132-byte K layout.
+    native_fp8=True uses E4M3FN Q and the corresponding 132-byte K layout on
+    gfx938. The native switches are mutually exclusive and default to False.
     """
     from ..fuse_topk_transform import topk_transform_ragged_v2
 
     rows, heads, _ = q.shape
-    if native_int8 and heads not in (16, 32):
-        raise ValueError("native INT8 sparse Prefill requires H=16 or H=32")
+    if native_int8 and native_fp8:
+        raise ValueError("select only one native 8-bit query type")
+    native_8bit = native_int8 or native_fp8
+    if native_8bit and heads not in (16, 32):
+        raise ValueError("native 8-bit sparse Prefill requires H=16 or H=32")
     width = num_max_sparse_blocks
     if (
         len(rows_per_request) != len(context_lens_per_request)
@@ -651,7 +667,7 @@ def prefill_sparse_mqa_fused(
             max_pages = max(max_pages, _cdiv(length, page_size))
         offset += count
     splits = _cdiv(width, 80)
-    query_bytes = heads * ((128 if native_int8 else 64) + 4 + 4)
+    query_bytes = heads * ((128 if native_8bit else 64) + 4 + 4)
     row_bytes = (
         width * (8 * 4 + 4)
         + max_pages * 4
@@ -685,14 +701,14 @@ def prefill_sparse_mqa_fused(
                     q[start:finish], raw_weights[start:finish], freqs_cis,
                     positions[start:finish], rope_dim, weight_scale,
                     compress_ratio, width, source[first:last], req_to_token,
-                    request_id, length, page_size, row_flags=row_flags, native_int8=native_int8,
+                    request_id, length, page_size, row_flags=row_flags, native_int8=native_int8, native_fp8=native_fp8,
                 ))
                 pages = data.pop()
             else:
                 data = list(prepare_prefill_sparse_query(
                     q[start:finish], raw_weights[start:finish], freqs_cis,
                     positions[start:finish], rope_dim, weight_scale,
-                    compress_ratio, width, native_int8=native_int8,
+                    compress_ratio, width, native_int8=native_int8, native_fp8=native_fp8,
                 ))
                 blocks, pages = prepare_prefill_sparse_candidates(
                     source[first:last], width, req_to_token, request_id,
@@ -730,7 +746,7 @@ def prefill_sparse_mqa_fused(
         del parts, tables, flags, page_rows, data, pages, row_flags
         paired_rows = all((finish - start) % 2 == 0 for _, start, finish in segments[:-1])
         logits = sparse_paged_mqa_logits(
-            payload if native_int8 else (payload, sf),
+            payload if native_8bit else (payload, sf),
             k_cache, weights, lengths, page_table, width * 8,
             is_prefill=True, table_block_size=page_size,
             candidate_blocks=blocks, schedule_meta=pairs,
@@ -846,17 +862,38 @@ def dsv41_indexer_rope_int8(
     )
 
 
+def dsv41_indexer_rope_fp8(
+    input, frequencies, positions, raw_weights=None, weight_scale=1.0,
+    cache=None, locations=None, page_size=64, ratio=1, norm_weight=None,
+    epsilon=1e-6,
+):
+    """Prepare E4M3FN queries or write E4M3FN Indexer keys on gfx938.
+
+    Uses the same geometry, BF16 RoPE/RMSNorm rounding, skipped locations,
+    and return order as ``dsv41_indexer_rope_int8``. Quantization happens
+    once with per-row FP32 scale max(amax,1e-6)/448; query scales are folded
+    into the optional FP32 head weights. K remains page-planar, 132 B/token.
+    No MXFP4 rounding or BF16 expansion is applied to the quantized cache.
+    """
+    return op.dsv41_indexer_rope_fp8(
+        input, frequencies, positions, raw_weights, weight_scale, cache,
+        locations, page_size, ratio, norm_weight, epsilon,
+    )
+
+
 def sparse_paged_mqa_logits(
     q, k_cache, weights, context_lens, block_table, max_context_len, *,
     is_prefill=False, table_block_size=None, candidate_blocks=None,
     schedule_meta=None, num_sms=None, paired_rows=False, clean_logits=False,
 ):
-    """Score candidate blocks directly from a paged FP4 or INT8 Indexer cache.
+    """Score candidate blocks directly from an FP4, INT8 or E4M3FN cache.
 
-    Native INT8 Q is a tensor [R,1,H,128] (or [R,H,128]); its FP32 Q scale
+    Native INT8/E4M3FN Q is a tensor [R,1,H,128] (or [R,H,128]); its FP32 Q scale
     is already folded into weights. MXFP4 Q is (packed payload, UE8M0 scales),
     with payload [R,1,H,64]. K stores page-planar payload followed by scales:
-    68 bytes/token for MXFP4, 132 for INT8. No format flag or conversion is used.
+    68 bytes/token for MXFP4, 132 for INT8/E4M3FN. Q's dtype selects the
+    interpretation of matching K payload bytes; no format flag or conversion
+    is used. E4M3FN scoring requires gfx938.
 
     Decode supplies physical candidate block IDs and compact valid lengths;
     table_block_size defaults to 8 independently of the K storage page size.
@@ -864,7 +901,7 @@ def sparse_paged_mqa_logits(
     candidate_blocks [R,M]; lengths bound original logical tokens. Its table
     block size defaults to the storage page size and output width is M*8.
     schedule_meta is the existing FP4 schedule (Decode) or query-pair vector
-    (Prefill); INT8 does not consume a schedule. num_sms/paired_rows preserve
+    (Prefill); the native 8-bit formats do not consume a schedule. num_sms/paired_rows preserve
     the existing FP4 Prefill launch contract. No tensor values are read on CPU.
 
     Returns FP32 logits with potentially padded row stride. By default only
@@ -882,19 +919,20 @@ def sparse_paged_mqa_logits(
         raise ValueError("sparse Prefill requires logical candidate_blocks")
 
     if isinstance(q, torch.Tensor):
-        if q.dtype != torch.int8 or k_cache.dtype not in (torch.int8, torch.uint8) or k_cache.shape[3] != 132:
-            raise ValueError("native sparse INT8 requires INT8 Q and a 132-byte K cache")
-        if not hasattr(op, "_indexer_logits_paged_int8"):
-            raise RuntimeError("sparse INT8 Indexer requires a rebuilt LightOp extension")
+        if q.dtype not in (torch.int8, torch.float8_e4m3fn) or k_cache.dtype not in (torch.int8, torch.uint8) or k_cache.shape[3] != 132:
+            raise ValueError("native sparse scoring requires INT8/E4M3FN Q and a 132-byte K cache")
+        symbol = "_indexer_logits_paged_fp8" if q.dtype == torch.float8_e4m3fn else "_indexer_logits_paged_int8"
+        if not hasattr(op, symbol):
+            raise RuntimeError("native sparse Indexer requires a rebuilt LightOp extension")
         if q.ndim == 3:
             q = q.unsqueeze(1)
-        return op._indexer_logits_paged_int8(
+        return getattr(op, symbol)(
             q, k_cache, weights, context_lens, block_table, max_context_len,
             block_size, candidate_blocks, 8, clean_logits,
         )
 
     if not isinstance(q, (tuple, list)) or len(q) != 2:
-        raise TypeError("Q must be an INT8 tensor or an MXFP4 (payload, scales) pair")
+        raise TypeError("Q must be an INT8/E4M3FN tensor or an MXFP4 (payload, scales) pair")
     payload, scales = q
     if (payload.dtype not in (torch.int8, torch.uint8) or payload.shape[-1] != 64
             or scales.dtype != torch.int32 or k_cache.shape[3] != 68

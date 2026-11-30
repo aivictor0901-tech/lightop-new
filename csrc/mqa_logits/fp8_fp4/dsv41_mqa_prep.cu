@@ -5,6 +5,7 @@
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/util/Float8_e4m3fn.h>
 #include <hip/hip_runtime.h>
 
 #include <climits>
@@ -20,7 +21,8 @@ __device__ __forceinline__ int64_t index_value(const void* p, bool wide, int64_t
 
 // A 32-lane subgroup owns one 128-channel row. Rotation is rounded once to
 // BF16, as in the existing indexed RoPE; quantization then happens only once.
-__global__ void indexed_rope_int8_kernel(
+template <bool Fp8>
+__global__ void indexer_rope_quantized_kernel(
     const at::BFloat16* input, const float* frequencies, const void* positions,
     bool wide_positions, int64_t frequency_rows, int64_t rows, int heads,
     const at::BFloat16* raw_weights, float weight_scale,
@@ -65,7 +67,7 @@ __global__ void indexed_rope_int8_kernel(
     #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
         maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
-    const float scale = fmaxf(maximum, 1.e-6f) / 127.f;
+    const float scale = fmaxf(maximum, 1.e-6f) / (Fp8 ? 448.f : 127.f);
     int8_t* destination = output ? output + row * 128 : nullptr;
     float* scale_destination = scales ? scales + row : nullptr;
     if (cache) {
@@ -76,8 +78,12 @@ __global__ void indexed_rope_int8_kernel(
         scale_destination = reinterpret_cast<float*>(page + page_size * 128) + slot % page_size;
     }
     #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        destination[column + j] = static_cast<int8_t>(fminf(127.f, fmaxf(-127.f, nearbyintf(values[j] / scale))));
+    for (int j = 0; j < 4; ++j) {
+        if constexpr (Fp8)
+            reinterpret_cast<uint8_t*>(destination)[column + j] = c10::Float8_e4m3fn(values[j] / scale).x;
+        else
+            destination[column + j] = static_cast<int8_t>(fminf(127.f, fmaxf(-127.f, nearbyintf(values[j] / scale))));
+    }
     if (lane == 0) {
         *scale_destination = scale;
         if (weights) {
@@ -316,7 +322,8 @@ std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_fp4(
     return {payload, scales};
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
+template <bool Fp8>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_rope_quantized(
     const torch::Tensor& input, const torch::Tensor& frequencies,
     const torch::Tensor& positions, const std::optional<torch::Tensor>& raw_weights,
     double weight_scale, const std::optional<torch::Tensor>& cache,
@@ -356,27 +363,54 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
                     "K mode requires H=1, contiguous 132-byte page-planar cache, and integer locations");
     }
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(input.device());
-    auto payload = cache ? torch::empty({0}, input.options().dtype(at::kChar))
-                         : torch::empty(input.sizes(), input.options().dtype(at::kChar));
+    if constexpr (Fp8) {
+        hipDeviceProp_t properties;
+        TORCH_CHECK(hipGetDeviceProperties(&properties, input.get_device()) == hipSuccess &&
+                    std::string(properties.gcnArchName).rfind("gfx938", 0) == 0,
+                    "FP8 E4M3 Indexer requires gfx938");
+    }
+    const auto dtype = Fp8 ? at::kFloat8_e4m3fn : at::kChar;
+    auto payload = cache ? torch::empty({0}, input.options().dtype(dtype))
+                         : torch::empty(input.sizes(), input.options().dtype(dtype));
     auto scales = cache ? torch::empty({0}, input.options().dtype(at::kFloat))
                         : torch::empty({input.size(0), input.size(1)}, input.options().dtype(at::kFloat));
     auto weights = raw_weights ? torch::empty_like(scales) : torch::empty({0}, scales.options());
     const int64_t rows = input.size(0) * input.size(1);
     TORCH_CHECK(rows <= int64_t(INT_MAX) * 8, "too many rows");
     if (rows) {
-        indexed_rope_int8_kernel<<<(rows + 7) / 8, 256, 0, at::hip::getCurrentHIPStream()>>>(
+        indexer_rope_quantized_kernel<Fp8><<<(rows + 7) / 8, 256, 0, at::hip::getCurrentHIPStream()>>>(
             input.data_ptr<at::BFloat16>(), reinterpret_cast<const float*>(frequencies.data_ptr()),
             positions.data_ptr(), positions.scalar_type() == at::kLong, frequencies.size(0), rows, input.size(1),
             raw_weights ? raw_weights->data_ptr<at::BFloat16>() : nullptr, float(weight_scale),
-            cache ? nullptr : payload.data_ptr<int8_t>(), cache ? nullptr : scales.data_ptr<float>(),
+            cache ? nullptr : reinterpret_cast<int8_t*>(payload.data_ptr()), cache ? nullptr : scales.data_ptr<float>(),
             raw_weights ? weights.data_ptr<float>() : nullptr,
             cache ? reinterpret_cast<uint8_t*>(cache->data_ptr()) : nullptr,
             cache ? cache->size(0) : 0, cache ? cache->stride(0) : 0,
             locations ? locations->data_ptr() : nullptr, locations && locations->scalar_type() == at::kLong, page_size, ratio,
             norm_weight ? norm_weight->data_ptr<at::BFloat16>() : nullptr, float(epsilon));
-        TORCH_CHECK(hipGetLastError() == hipSuccess, "direct INT8 RoPE preparation launch failed");
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "direct 8-bit RoPE preparation launch failed");
     }
     return {payload, scales, weights};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
+    const torch::Tensor& input, const torch::Tensor& frequencies,
+    const torch::Tensor& positions, const std::optional<torch::Tensor>& raw_weights,
+    double weight_scale, const std::optional<torch::Tensor>& cache,
+    const std::optional<torch::Tensor>& locations, int64_t page_size, int64_t ratio,
+    const std::optional<torch::Tensor>& norm_weight, double epsilon) {
+    return indexer_rope_quantized<false>(input, frequencies, positions, raw_weights,
+        weight_scale, cache, locations, page_size, ratio, norm_weight, epsilon);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_fp8(
+    const torch::Tensor& input, const torch::Tensor& frequencies,
+    const torch::Tensor& positions, const std::optional<torch::Tensor>& raw_weights,
+    double weight_scale, const std::optional<torch::Tensor>& cache,
+    const std::optional<torch::Tensor>& locations, int64_t page_size, int64_t ratio,
+    const std::optional<torch::Tensor>& norm_weight, double epsilon) {
+    return indexer_rope_quantized<true>(input, frequencies, positions, raw_weights,
+        weight_scale, cache, locations, page_size, ratio, norm_weight, epsilon);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_int8(

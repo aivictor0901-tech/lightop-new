@@ -48,4 +48,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
 std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_int8(
     const torch::Tensor& cache, const torch::Tensor& slots, int64_t page_size);
 
+// E4M3FN payload with one positive FP32 scale per 128-channel row.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_fp8(
+    const torch::Tensor& input, const torch::Tensor& frequencies,
+    const torch::Tensor& positions,
+    const std::optional<torch::Tensor>& raw_weights = std::nullopt,
+    double weight_scale = 1.0,
+    const std::optional<torch::Tensor>& cache = std::nullopt,
+    const std::optional<torch::Tensor>& locations = std::nullopt,
+    int64_t page_size = 64, int64_t ratio = 1,
+    const std::optional<torch::Tensor>& norm_weight = std::nullopt, double epsilon = 1e-6);
+
 }  // namespace lightop::fp4_mqa

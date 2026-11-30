@@ -3,6 +3,8 @@
 
 """Direct bindings for native KV-cache operators."""
 
+import torch
+
 from .. import op as lightop_native
 
 fuse_act_quant_and_store_index_k_cache = (
@@ -84,3 +86,16 @@ def dsv41_gather_index_k_int8(cache, slots, page_size=64):
 
 
 __all__.append("dsv41_gather_index_k_int8")
+
+
+def dsv41_gather_index_k_fp8(cache, slots, page_size=64):
+    """Gather E4M3FN payload and per-token FP32 scales without numeric conversion.
+
+    Cache storage is page-planar with 128 payload bytes and four scale bytes
+    per token. The payload is returned as an E4M3FN view of the copied bytes.
+    """
+    payload, scales = dsv41_gather_index_k_int8(cache, slots, page_size)
+    return payload.view(torch.float8_e4m3fn), scales
+
+
+__all__.append("dsv41_gather_index_k_fp8")

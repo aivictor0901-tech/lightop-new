@@ -25,15 +25,17 @@ namespace deep_gemm {
 
 #define USE_CLEAN_LOGITS 1
 
-torch::Tensor indexer_logits_paged_int8(
+template <bool Fp8>
+torch::Tensor indexer_logits_paged_quantized(
     const torch::Tensor& q, const torch::Tensor& cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens,
     const torch::Tensor& block_table, int64_t max_context_len,
     int64_t table_block_size, const std::optional<torch::Tensor>& candidate_blocks,
     int64_t candidate_block_size, bool clean_logits) {
-    TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kChar && q.dim() == 4 &&
+    const auto dtype = Fp8 ? at::kFloat8_e4m3fn : at::kChar;
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == dtype && q.dim() == 4 &&
                 q.size(1) == 1 && q.size(3) == 128 && q.is_contiguous(),
-                "Q must be contiguous HIP INT8 [rows,1,heads,128]");
+                "Q must have the selected 8-bit dtype and contiguous HIP [rows,1,heads,128] layout");
     const int64_t rows = q.size(0), heads = q.size(2);
     TORCH_CHECK((heads == 16 || heads == 32 || heads == 64) && rows <= 65535,
                 "supported heads=16/32/64, rows<=65535");
@@ -71,6 +73,10 @@ torch::Tensor indexer_logits_paged_int8(
     TORCH_CHECK(hipGetDeviceProperties(&device_properties, q.get_device()) == hipSuccess,
                 "INT8 Indexer: failed to get HIP device properties");
     const std::string architecture(device_properties.gcnArchName);
+    if constexpr (Fp8) {
+        TORCH_CHECK(architecture.rfind("gfx938", 0) == 0,
+                    "FP8 E4M3 Indexer MMAC requires gfx938");
+    }
     TORCH_CHECK(architecture.rfind("gfx936", 0) == 0 ||
                 architecture.rfind("gfx938", 0) == 0 ||
                 architecture.rfind("gfx928", 0) == 0 ||
@@ -106,16 +112,16 @@ torch::Tensor indexer_logits_paged_int8(
             if (rows >= 24 && architecture.rfind("gfx936", 0) == 0 &&
                 device_properties.multiProcessorCount == 80) {
                 const dim3 rows_first_grid(rows, blocks);
-                indexer_logits_paged_int8_kernel<H, C, T, S, Clean, true><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
-                    q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
+                indexer_logits_paged_kernel<H, C, T, S, Clean, true, Fp8><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
+                    reinterpret_cast<const int8_t*>(q.data_ptr()), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
                     context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), nullptr, output.data_ptr<float>(),
                     max_context_len, stride, block_table.size(1), block_table.stride(0), 0, 0,
                     table_block_size, candidate_block_size, cache.size(1), cache.size(0), cache.stride(0));
                 return;
             }
         }
-        indexer_logits_paged_int8_kernel<H, C, T, S, Clean><<<grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
-            q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
+        indexer_logits_paged_kernel<H, C, T, S, Clean, false, Fp8><<<grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
+            reinterpret_cast<const int8_t*>(q.data_ptr()), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
             context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
             candidate_blocks ? candidate_blocks->data_ptr<int32_t>() : nullptr, output.data_ptr<float>(),
             max_context_len, stride, block_table.size(1), block_table.stride(0),
@@ -144,6 +150,28 @@ torch::Tensor indexer_logits_paged_int8(
     else dispatch(std::integral_constant<int, 64>{});
     TORCH_CHECK(hipGetLastError() == hipSuccess, "indexed INT8 MQA launch failed");
     return output.slice(1, 0, max_context_len);
+}
+
+torch::Tensor indexer_logits_paged_int8(
+    const torch::Tensor& q, const torch::Tensor& cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t table_block_size, const std::optional<torch::Tensor>& candidate_blocks,
+    int64_t candidate_block_size, bool clean_logits) {
+    return indexer_logits_paged_quantized<false>(q, cache, weights, context_lens,
+        block_table, max_context_len, table_block_size, candidate_blocks,
+        candidate_block_size, clean_logits);
+}
+
+torch::Tensor indexer_logits_paged_fp8(
+    const torch::Tensor& q, const torch::Tensor& cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t table_block_size, const std::optional<torch::Tensor>& candidate_blocks,
+    int64_t candidate_block_size, bool clean_logits) {
+    return indexer_logits_paged_quantized<true>(q, cache, weights, context_lens,
+        block_table, max_context_len, table_block_size, candidate_blocks,
+        candidate_block_size, clean_logits);
 }
 
 #define DISPATCH_ALIGNED_BATCH(ALIGNED_BATCH, SMS) \

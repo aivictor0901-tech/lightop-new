@@ -828,6 +828,7 @@ def mqa_logits(
     clean_logit: bool = True,
     D_out: Optional[torch.Tensor] = None,
     native_int8: bool = False,
+    native_fp8: bool = False,
 ) -> torch.Tensor:
     """Compute MQA logits using the selected native backend.
 
@@ -844,6 +845,8 @@ def mqa_logits(
     Weights must already include any required Q quantization scale.
     native_int8=True selects the stride-aware INT8 backend for this call only,
     without changing the process-wide backend for BF16/FP8 or other callers.
+    native_fp8=True selects the stride-aware gfx938 E4M3FN backend for this
+    call only. The two native selection flags are mutually exclusive.
     """
     q_seq_len, num_heads, head_dim = Q.shape
     kv_seq_len = K.shape[0]
@@ -851,7 +854,9 @@ def mqa_logits(
     assert num_heads in [1, 2, 4, 8, 16, 32, 64, 128], "num_heads only support [1, 2, 4, 8, 16, 32, 64, 128]"
     assert head_dim == 128, "head_dim only support 128"
     
-    selection = {"native_int8": True} if native_int8 else {}
+    if native_int8 and native_fp8:
+        raise ValueError("select only one native 8-bit scorer")
+    selection = {"native_int8": True} if native_int8 else ({"native_fp8": True} if native_fp8 else {})
     outs = op.mqa_logits(
         Q, K, Weights, ks, ke, 
         q_seq_len, kv_seq_len, num_heads, head_dim, 

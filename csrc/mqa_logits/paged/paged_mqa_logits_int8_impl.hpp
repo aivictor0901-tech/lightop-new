@@ -5,6 +5,7 @@
 
 #include "../../include/hcu_mmac.h"
 #include "paged_mqa_logits_impl.hpp"
+#include <type_traits>
 
 namespace lightop {
 namespace deep_gemm {
@@ -33,14 +34,38 @@ inline __device__ __forceinline__ void builtin_i8_mmac(const int8x8_t& reg_a, co
 #endif
 }
 
+template <bool Fp8, typename Accumulator>
+inline __device__ __forceinline__ void indexer_mmac(
+    const int8x8_t& a, const int8x8_t& b, Accumulator& accumulator) {
+    if constexpr (Fp8) {
+#if defined(__gfx938__)
+        accumulator = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+            *reinterpret_cast<const intx2*>(&a), *reinterpret_cast<const intx2*>(&b),
+            accumulator, false, false);
+#endif
+    } else {
+        builtin_i8_mmac(a, b, accumulator);
+    }
+}
+
 // DTK's wave64 acquire/release synchronization, from amd_warp_sync_functions.h.
 // Used only after Q's cross-wave handoff: each wave then owns a disjoint 2KiB
-// K region. Preserve cross-lane LDS visibility and completion before overwrite.
+// K region. E4M3 on gfx938 can use the same wave-private visibility contract;
+// retain the existing CTA-wide synchronization for gfx938 INT8.
+template <bool Fp8>
 inline __device__ __forceinline__ void indexed_wave_barrier() {
 #if defined(__gfx936__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#elif defined(__gfx938__)
+    if constexpr (Fp8) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    } else {
+        __syncthreads();
+    }
 #else
     __syncthreads();
 #endif
@@ -60,8 +85,8 @@ inline __device__ __forceinline__ int indexed_wave_uniform(int value) {
 // cache pages and optional candidate addressing. Dense waves process two
 // complete pages to amortize Q/weight setup; general/candidate waves retain
 // four tiles. Invalid tokens write -inf without reading their page.
-template<int Heads, bool Candidates, int TableBlock = 0, int StoragePage = 0, bool Clean = true, bool RowsFirst = false>
-__global__ void indexer_logits_paged_int8_kernel(
+template<int Heads, bool Candidates, int TableBlock = 0, int StoragePage = 0, bool Clean = true, bool RowsFirst = false, bool Fp8 = false>
+__global__ void indexer_logits_paged_kernel(
     const int8_t* q, const uint8_t* cache, const float* weights,
     const int32_t* lengths, const int32_t* table, const int32_t* candidates,
     float* output, int width, int output_stride, int table_columns,
@@ -203,8 +228,9 @@ __global__ void indexer_logits_paged_int8_kernel(
             const int swizzled = ((channel / 16) ^ (load_token & 7)) * 16;
             *reinterpret_cast<uint4*>(key_tiles + (wave * 16 + load_token) * 128 + swizzled) = vector;
         }
-        indexed_wave_barrier();
-        int32x4_t acc[HeadTiles];
+        indexed_wave_barrier<Fp8>();
+        using Accumulator = std::conditional_t<Fp8, fp32x4, int32x4_t>;
+        Accumulator acc[HeadTiles];
         #pragma unroll
         for (int h = 0; h < HeadTiles; ++h) acc[h] = {0, 0, 0, 0};
         #pragma unroll
@@ -214,7 +240,7 @@ __global__ void indexer_logits_paged_int8_kernel(
             const int8x8_t key = *reinterpret_cast<const int8x8_t*>(
                 key_tiles + (wave * 16 + token_lane) * 128 + swizzled);
             #pragma unroll
-            for (int h = 0; h < HeadTiles; ++h) builtin_i8_mmac(key, queries[h][k], acc[h]);
+            for (int h = 0; h < HeadTiles; ++h) indexer_mmac<Fp8>(key, queries[h][k], acc[h]);
         }
         float sum = 0.f;
         #pragma unroll
@@ -227,7 +253,7 @@ __global__ void indexer_logits_paged_int8_kernel(
         sum += __shfl_down(sum, 32, 64);
         if (lane < 16 && column < width)
             output[int64_t(row) * output_stride + column] = valid ? sum : -INFINITY;
-        indexed_wave_barrier();
+        indexed_wave_barrier<Fp8>();
     }
     }
 }

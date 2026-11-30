@@ -4,11 +4,13 @@
 #include "prefill_sparse_sort.h"
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/util/Float8_e4m3fn.h>
 #include <hip/hip_runtime.h>
 #include <rocprim/block/block_radix_sort.hpp>
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -122,7 +124,7 @@ __device__ __forceinline__ void prepare_geometry(Geometry a, int row, int page_r
     }
 }
 
-template<int Lanes, bool Combined, bool Fast, bool Dense=false, bool Direct=false, bool FuseSort=false, bool Int8=false>
+template<int Lanes, bool Combined, bool Fast, bool Dense=false, bool Direct=false, bool FuseSort=false, bool Int8=false, bool Fp8=false>
 __global__ __launch_bounds__(256) void sparse_fp8_fp4_paged_mqa_logits__prepare_query(
     const at::BFloat16* q, const at::BFloat16* raw, const float* frequency,
     const void* positions, bool position64, bool aligned_q, int rows, int heads, int rope,
@@ -173,21 +175,26 @@ __global__ __launch_bounds__(256) void sparse_fp8_fp4_paged_mqa_logits__prepare_
                 } else freq=reinterpret_cast<const float2*>(frequency+f)[0];
                 float c=freq.x,t=freq.y;
                 re[i]=bf16_round(r*c-s*t);
-                if constexpr(Int8) im[i]=bf16_round(fmaf(s,c,r*t));
+                if constexpr(Int8 || Fp8) im[i]=bf16_round(fmaf(s,c,r*t));
                 else im[i]=bf16_round(r*t+s*c);
             } else {re[i]=r;im[i]=s;}
             amax=fmaxf(amax,fmaxf(fabsf(re[i]),fabsf(im[i])));
         }
-        if constexpr(Int8) {
+        if constexpr(Int8 || Fp8) {
             #pragma unroll
             for(int delta=Lanes/2;delta;delta/=2)
                 amax=fmaxf(amax,__shfl_xor(amax,delta,Lanes));
-            const float scale=fmaxf(amax,1.e-6f)/127.f;
+            const float scale=fmaxf(amax,1.e-6f)/(Fp8 ? 448.f : 127.f);
             auto* dst=payload+int64_t(qh)*128+lane*Pairs*2;
             #pragma unroll
             for(int i=0;i<Pairs;++i) {
-                dst[2*i]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(re[i]/scale))));
-                dst[2*i+1]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(im[i]/scale))));
+                if constexpr(Fp8) {
+                    reinterpret_cast<uint8_t*>(dst)[2*i]=c10::Float8_e4m3fn(re[i]/scale).x;
+                    reinterpret_cast<uint8_t*>(dst)[2*i+1]=c10::Float8_e4m3fn(im[i]/scale).x;
+                } else {
+                    dst[2*i]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(re[i]/scale))));
+                    dst[2*i+1]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(im[i]/scale))));
+                }
             }
             if(lane==0) {
                 reinterpret_cast<float*>(scales)[qh]=scale;
@@ -429,7 +436,8 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     const at::Tensor& q,const at::Tensor& raw,const at::Tensor& frequency,const at::Tensor& positions,
     int64_t rope,double scale,int64_t ratio,int64_t width,bool fast,c10::optional<at::Tensor> source,
     c10::optional<at::Tensor> map,c10::optional<at::Tensor> request,int64_t context,int64_t page,
-    c10::optional<at::Tensor> flags,int64_t lanes,bool native_int8) {
+    c10::optional<at::Tensor> flags,int64_t lanes,bool native_int8,bool native_fp8) {
+    TORCH_CHECK(!(native_int8 && native_fp8), "select only one native 8-bit query type");
     TORCH_CHECK(q.is_cuda() && q.scalar_type()==at::kBFloat16 && q.dim()==3 && q.size(2)==128 && q.stride(2)==1,"q must be GPU BF16 [R,H,128]");
     auto d=q.device();int64_t rows=q.size(0),heads=q.size(1);
     TORCH_CHECK(heads>0 && heads<=32 && heads%4==0 && raw.device()==d && raw.scalar_type()==at::kBFloat16 && raw.dim()==2 && raw.size(0)==rows && raw.size(1)==heads,"invalid BF16 head weights");
@@ -438,9 +446,16 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     TORCH_CHECK(rope>=0 && rope<=128 && rope%2==0 && frequency.size(1)>=rope/2 && ratio>0 && width>0 && width<=4096 && width%4==0,"invalid query geometry");
     TORCH_CHECK(lanes==4 || lanes==8 || lanes==16,"lanes must be 4,8 or16");
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(d);
+    if(native_fp8) {
+        hipDeviceProp_t properties;
+        TORCH_CHECK(hipGetDeviceProperties(&properties,q.get_device())==hipSuccess &&
+                    std::string(properties.gcnArchName).rfind("gfx938",0)==0,
+                    "FP8 E4M3 Indexer requires gfx938");
+    }
+    const bool native_8bit=native_int8 || native_fp8;
     auto i=q.options().dtype(at::kInt);std::vector<at::Tensor> out;
-    out.push_back(at::empty({rows,1,heads,native_int8 ? 128 : 64},q.options().dtype(at::kChar)));
-    out.push_back(at::empty({rows,1,heads},native_int8 ? q.options().dtype(at::kFloat) : i));out.push_back(at::empty({rows,heads},q.options().dtype(at::kFloat)));
+    out.push_back(at::empty({rows,1,heads,native_8bit ? 128 : 64},q.options().dtype(native_fp8 ? at::kFloat8_e4m3fn : at::kChar)));
+    out.push_back(at::empty({rows,1,heads},native_8bit ? q.options().dtype(at::kFloat) : i));out.push_back(at::empty({rows,heads},q.options().dtype(at::kFloat)));
     for(int n=0;n<4;++n)out.push_back(at::empty({rows},i));
     Geometry g;at::Tensor f;
     if(source) {
@@ -455,19 +470,21 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
         && positions.is_contiguous() && frequency.stride(0)==32 && frequency.stride(1)==1
         && source->size(1)==2048 && source->stride(0)==2048 && page==64 && aligned_q
         && reinterpret_cast<uintptr_t>(q.data_ptr())%16==0 && reinterpret_cast<uintptr_t>(frequency.data_ptr())%16==0;
-    #define ARGS q.data_ptr<at::BFloat16>(),raw.data_ptr<at::BFloat16>(),reinterpret_cast<const float*>(frequency.data_ptr()),positions.data_ptr(),positions.scalar_type()==at::kLong,aligned_q,rows,heads,rope,float(scale),ratio,width,fast,q.stride(0),q.stride(1),raw.stride(0),raw.stride(1),positions.stride(0),frequency.stride(0)*2,frequency.stride(1)*2,out[0].data_ptr<int8_t>(),reinterpret_cast<int32_t*>(out[1].data_ptr()),out[2].data_ptr<float>(),out[3].data_ptr<int32_t>(),out[4].data_ptr<int32_t>(),out[5].data_ptr<int32_t>(),out[6].data_ptr<int32_t>(),g
+    #define ARGS q.data_ptr<at::BFloat16>(),raw.data_ptr<at::BFloat16>(),reinterpret_cast<const float*>(frequency.data_ptr()),positions.data_ptr(),positions.scalar_type()==at::kLong,aligned_q,rows,heads,rope,float(scale),ratio,width,fast,q.stride(0),q.stride(1),raw.stride(0),raw.stride(1),positions.stride(0),frequency.stride(0)*2,frequency.stride(1)*2,reinterpret_cast<int8_t*>(out[0].data_ptr()),reinterpret_cast<int32_t*>(out[1].data_ptr()),out[2].data_ptr<float>(),out[3].data_ptr<int32_t>(),out[4].data_ptr<int32_t>(),out[5].data_ptr<int32_t>(),out[6].data_ptr<int32_t>(),g
     #define LAUNCH(L,C,G,T) if(fast) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,false>),dim3(G),dim3(T),0,stream,ARGS);}
     #define DENSE_QUERY(L,G,T) if(direct) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);}
     // Reuse the certified short-row geometry for INT8 without changing its
     // FMA/RNE quantization. This also distributes page gathers across rows;
     // the same sort preserves candidate multiplicity and refreshes flags.
-    const bool short_int8=native_int8 && dense && rows<=32;
-    bool fused_sort=short_int8 || (!native_int8 && dense && fast && rows<=32);
+    const bool short_int8=native_8bit && dense && rows<=32;
+    bool fused_sort=short_int8 || (!native_8bit && dense && fast && rows<=32);
     #define SHORT_QUERY(L,G,T) if(direct) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,false,true>),dim3(G),dim3(T),0,stream,ARGS);}
-    #define INT8_QUERY(L,C,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,false,false,false,false,true>),dim3(G),dim3(T),0,stream,ARGS)
-    #define SHORT_INT8_QUERY(L,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,false,true,false,true,true>),dim3(G),dim3(T),0,stream,ARGS)
+    #define INT8_QUERY(L,C,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,false,false,false,false,!Fp8,Fp8>),dim3(G),dim3(T),0,stream,ARGS)
+    #define SHORT_INT8_QUERY(L,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,false,true,false,true,!Fp8,Fp8>),dim3(G),dim3(T),0,stream,ARGS)
     if(rows) {
-        if(native_int8) {
+        if(native_8bit) {
+            const auto launch_quantized=[&](auto fp8_tag) {
+            constexpr bool Fp8=decltype(fp8_tag)::value;
             if(short_int8) {
                 if(lanes==4) {SHORT_INT8_QUERY(4,rows,128);}
                 else if(lanes==8) {SHORT_INT8_QUERY(8,rows,256);}
@@ -479,6 +496,9 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
             else if(lanes==4) {INT8_QUERY(4,false,(rows*heads+31)/32,128);}
             else if(lanes==8) {INT8_QUERY(8,false,(rows*heads+31)/32,256);}
             else {INT8_QUERY(16,false,(rows*heads+15)/16,256);}
+            };
+            if(native_fp8) launch_quantized(std::true_type{});
+            else launch_quantized(std::false_type{});
         } else
         if(fused_sort) {
             bool direct=ratio==1 && positions.scalar_type()==at::kInt && map->scalar_type()==at::kInt && request->scalar_type()==at::kInt;
