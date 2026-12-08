@@ -5,6 +5,7 @@
 
 from ._peer import PrefillPeerBuffer
 
+from .vocab import PrefillVocabExchange
 
 
-__all__ = ["PrefillPeerBuffer"]
+__all__ = ["PrefillPeerBuffer", "PrefillVocabExchange"]
