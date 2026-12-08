@@ -217,6 +217,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../kernels/communication/prefill_peer_epoch.h"
 #include "../kernels/communication/prefill_ipc_copy.h"
 #include "../kernels/communication/prefill_vocab.h"
+#include "../kernels/communication/prefill_int8_combine.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -2418,6 +2419,8 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("prefill_ipc_pull", &lightop::communication::prefill_ipc_pull);
   m.def("prefill_ipc_copy_local", &lightop::communication::prefill_ipc_copy_local);
   m.def("prefill_vocab_scatter", &lightop::communication::prefill_vocab_scatter);
+  m.def("prefill_int8_combine_send", &lightop::communication::prefill_int8_combine_send);
+  m.def("prefill_int8_combine_receive", &lightop::communication::prefill_int8_combine_receive);
   m.def("prefill_peer_epoch", &lightop::communication::prefill_peer_epoch,
         py::arg("peers"), py::arg("local_address"), py::arg("rank"));
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,

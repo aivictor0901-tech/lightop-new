@@ -1,4 +1,8 @@
-"""HCU peer IPC layout, buffer reuse, and vocabulary lookup."""
+"""HCU IPC layout, buffer reuse, and EP rank-partial correctness.
+
+The tests use independent collective, vocabulary lookup, and quantization
+references. Run on a single host with visible peer-connected HCU devices.
+"""
 
 import pytest
 import torch
@@ -62,6 +66,64 @@ def _check_peer_and_vocab(rank, world, control):
         assert torch.equal(result.view(torch.int16), expected.view(torch.int16)), rank
 
 
+def _expert_rows(rank, cap, hidden, world, topk, device):
+    columns = torch.arange(hidden, device=device)
+    rows = torch.arange(world * cap * topk, device=device)[:, None]
+    # Each tile gets a known positive maximum. Its INT8 scaled nonzero values
+    # stay away from half-integer boundaries under different division codegen.
+    values = (rows + 2 * rank + columns) % 3 - 1
+    return torch.where(columns % 256 == 0, 1, values).to(torch.bfloat16)
+
+
+def _check_combine(rank, world, control):
+    from lightop.communication import Int8RankPartials
+
+    device = torch.device('cuda', rank)
+    cap, hidden, topk = 8, 512, 4
+    counts = torch.arange(world * cap * topk, device=device, dtype=torch.int32).view(world, cap, topk)
+    inverse = torch.full_like(counts, -1)
+    inverse[rank, :, :2] = counts[rank, :, :2]
+    inverse[(rank - 1) % world, :, 2] = counts[(rank - 1) % world, :, 2]
+    weight = torch.tensor([0.5, 0.25, 0.125, 0.0], device=device).expand_as(counts).contiguous()
+    down = _expert_rows(rank, cap, hidden, world, topk, device)
+    next_rank = (rank + 1) % world
+    ids = torch.tensor([2 * rank, 2 * rank + 1, 2 * next_rank, -1], device=device,
+                       dtype=torch.int32).expand(cap, topk).contiguous()
+    shared = torch.full((cap, hidden), 0.25, device=device, dtype=torch.bfloat16)
+    result = torch.empty_like(shared)
+    partials = Int8RankPartials(dist.group.WORLD, cap, hidden, device, control_group=control)
+
+    def roundtrip(partial):
+        partial = partial.to(torch.bfloat16).float().view(cap, -1, 256)
+        scale = (partial.abs().amax(dim=-1, keepdim=True) / 127).clamp_min(1e-20)
+        magnitude = (partial.abs() / scale + 0.5).floor().clamp_max(127)
+        return (torch.copysign(magnitude, partial) * scale).view(cap, hidden)
+
+    routes = counts[rank].to(torch.int64)
+    local = roundtrip(0.5 * down[routes[:, 0]].float() + 0.25 * down[routes[:, 1]].float())
+    other = _expert_rows(next_rank, cap, hidden, world, topk, device)
+    remote = roundtrip(0.125 * other[routes[:, 2]].float())
+    unfused = (local + remote).to(torch.bfloat16)
+    expected = (unfused.float() * 0.5).to(torch.bfloat16)
+    expected = (expected.float() + shared.float()).to(torch.bfloat16)
+
+    for skip_invalid in (False, True):
+        partials.send(inverse, weight, down, topk, groups_per_cta=4, num_warps=2,
+                      skip_invalid_routes=skip_invalid)
+        partials.barrier()
+        partials.receive(ids, result, 2, topk, shared_output=shared, routed_scaling_factor=0.5)
+        assert torch.equal(result, expected), (rank, skip_invalid)
+        partials.barrier()
+
+    partials.send(inverse, weight, down, topk, groups_per_cta=1, num_warps=1)
+    partials.barrier()
+    # Different ID width, non-vector-aligned output, and no fused epilogue.
+    unaligned = torch.empty(cap * hidden + 1, device=device, dtype=torch.bfloat16)[1:]
+    partials.receive(ids.to(torch.int64), unaligned.view(cap, hidden), 2, topk, receive_block=128)
+    assert torch.equal(unaligned.view(cap, hidden), unfused), rank
+    partials.barrier()
+
+
 def _run_rank(rank, world, init_file, case):
     torch.cuda.set_device(rank)
     dist.init_process_group('nccl', init_method=f'file://{init_file}', rank=rank, world_size=world)
@@ -74,7 +136,7 @@ def _run_rank(rank, world, init_file, case):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize('world, case', [(2, _check_peer_and_vocab)])
+@pytest.mark.parametrize('world, case', [(2, _check_peer_and_vocab), (8, _check_combine)])
 def test_prefill_communication(tmp_path, world, case):
     if not torch.version.hip or torch.cuda.device_count() < world:
         pytest.skip(f'requires {world} peer-connected HCU devices')

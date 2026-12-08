@@ -7,5 +7,6 @@ from ._peer import PrefillPeerBuffer
 
 from .vocab import PrefillVocabExchange
 
+from .moe import Int8RankPartials
 
-__all__ = ["PrefillPeerBuffer", "PrefillVocabExchange"]
+__all__ = ["Int8RankPartials", "PrefillPeerBuffer", "PrefillVocabExchange"]
