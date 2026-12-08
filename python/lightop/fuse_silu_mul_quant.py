@@ -189,8 +189,13 @@ def fuse_silu_mul_clamp_quant_ep(
     use_gelu: bool = False,
     smooth_scale: Optional[torch.Tensor] = None,
     round_silu: bool = True,
+    *, prefill_fast: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run masked EP clamp + activation + optional smooth + INT8 quant."""
+    """Run masked EP clamp, activation, optional smoothing and INT8 quant.
+
+    Large, preallocated flat workspaces can use the gfx936 wave64 kernel.
+    ``prefill_fast`` remains an optional override for existing callers.
+    """
     if input.dim() != 3 or input.shape[-1] % 2 != 0:
         raise ValueError(
             "input must have shape [experts, tokens, 2 * hidden]"
@@ -203,6 +208,15 @@ def fuse_silu_mul_clamp_quant_ep(
     experts, tokens, doubled_hidden = input.shape
     hidden = doubled_hidden // 2
     _validate_clamp_quant_smooth_scale(input, smooth_scale, hidden)
+    if prefill_fast is None:
+        # The flat Prefill workspace is supplied by the caller. Decode passes
+        # a small grid hint and lets the wrapper allocate its per-expert output.
+        prefill_fast = (
+            expect_m >= 8192
+            and tokens >= 8192
+            and output is not None
+            and scales is not None
+        )
     if output is None:
         output = torch.empty(
             (experts, tokens, hidden),
@@ -215,6 +229,12 @@ def fuse_silu_mul_clamp_quant_ep(
             dtype=torch.float32,
             device=input.device,
         )
+    if prefill_fast and not use_gelu and smooth_scale is None and round_silu:
+        from .activation import _prefill_swiglu
+
+        if _prefill_swiglu.supports(input, mask_m, output, scales, limit):
+            _prefill_swiglu.launch(input, mask_m, output, scales, float(limit))
+            return output, scales
     _run_clamp_quant(
         op.fuse_silu_mul_clamp_quant_ep,
         (

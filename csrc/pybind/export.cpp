@@ -218,6 +218,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../kernels/communication/prefill_ipc_copy.h"
 #include "../kernels/communication/prefill_vocab.h"
 #include "../kernels/communication/prefill_int8_combine.h"
+#include "../kernels/gated_activation/prefill_swiglu_d2304.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -1671,6 +1672,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("num_local_tokens_tensor") = py::none(),
       py::arg("expect_m") = -1,
       py::arg("round_silu") = true);
+  m.def("prefill_swiglu_build_table", &lightop::activation::prefill_swiglu_build_table,
+        py::arg("table"), py::arg("limit"));
+  m.def("prefill_swiglu_d2304", &lightop::activation::prefill_swiglu_d2304,
+        py::arg("input"), py::arg("valid_rows"), py::arg("output"), py::arg("scales"),
+        py::arg("table"), py::arg("limit"));
   m.def(
       "fuse_silu_mul_clamp_quant_ep",
       &at::native::fuse_silu_mul_clamp_quant_ep,
