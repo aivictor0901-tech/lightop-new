@@ -214,6 +214,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
+#include "../kernels/communication/prefill_peer_epoch.h"
+#include "../kernels/communication/prefill_ipc_copy.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -2411,6 +2413,11 @@ m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        py::arg("bs"),
        py::arg("page_size"));
 m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vscale_kv_store, "mimo_v2_split_rope_vscale_kv_store");            
+  m.def("prefill_ipc_stage", &lightop::communication::prefill_ipc_stage);
+  m.def("prefill_ipc_pull", &lightop::communication::prefill_ipc_pull);
+  m.def("prefill_ipc_copy_local", &lightop::communication::prefill_ipc_copy_local);
+  m.def("prefill_peer_epoch", &lightop::communication::prefill_peer_epoch,
+        py::arg("peers"), py::arg("local_address"), py::arg("rank"));
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,
