@@ -8,5 +8,11 @@ from ._peer import PrefillPeerBuffer
 from .vocab import PrefillVocabExchange
 
 from .moe import Int8RankPartials
+from .two_node import TwoNodePrefillGather
 
-__all__ = ["Int8RankPartials", "PrefillPeerBuffer", "PrefillVocabExchange"]
+__all__ = [
+    "Int8RankPartials",
+    "PrefillPeerBuffer",
+    "PrefillVocabExchange",
+    "TwoNodePrefillGather",
+]

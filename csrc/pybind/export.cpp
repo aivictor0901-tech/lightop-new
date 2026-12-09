@@ -216,6 +216,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../kernels/sampling/markov_gemv_argmax.h"
 #include "../kernels/communication/prefill_peer_epoch.h"
 #include "../kernels/communication/prefill_ipc_copy.h"
+#include "../kernels/communication/prefill_two_node_gather.h"
 #include "../kernels/communication/prefill_vocab.h"
 #include "../kernels/communication/prefill_int8_combine.h"
 #include "../kernels/gated_activation/prefill_swiglu_d2304.h"
@@ -2429,6 +2430,19 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("prefill_int8_combine_receive", &lightop::communication::prefill_int8_combine_receive);
   m.def("prefill_peer_epoch", &lightop::communication::prefill_peer_epoch,
         py::arg("peers"), py::arg("local_address"), py::arg("rank"));
+#ifdef LIGHTOP_HAS_RCCL
+  m.def("prefill_pair_unique_id", [] {
+    return py::bytes(lightop::communication::prefill_pair_unique_id());
+  });
+  m.def("prefill_pair_open", &lightop::communication::prefill_pair_open,
+        py::arg("encoded_id"), py::arg("node"), py::arg("device"));
+  m.def("prefill_pair_close", &lightop::communication::prefill_pair_close,
+        py::arg("communicator"));
+  m.def("prefill_two_node_gather", &lightop::communication::prefill_two_node_gather,
+        py::arg("output"), py::arg("shard"), py::arg("peers"), py::arg("flags"),
+        py::arg("communicator"), py::arg("staging_address"), py::arg("flag_address"),
+        py::arg("slot_bytes"), py::arg("local_rank"), py::arg("interleave") = false);
+#endif
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,

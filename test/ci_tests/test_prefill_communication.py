@@ -2,7 +2,12 @@
 
 The tests use independent collective, vocabulary lookup, and quantization
 references. Run on a single host with visible peer-connected HCU devices.
+
+For the two-node test, run torchrun with two hosts and four or eight workers
+per host, using -m pytest on this file with -k two_node.
 """
+
+import os
 
 import pytest
 import torch
@@ -141,3 +146,46 @@ def test_prefill_communication(tmp_path, world, case):
     if not torch.version.hip or torch.cuda.device_count() < world:
         pytest.skip(f'requires {world} peer-connected HCU devices')
     mp.spawn(_run_rank, args=(world, str(tmp_path / 'rendezvous'), case), nprocs=world, join=True)
+
+
+def test_two_node_prefill_gather():
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if world not in (8, 16) or world != 2 * local_size:
+        pytest.skip("requires torchrun on two hosts with four or eight ranks per host")
+    if not torch.version.hip or torch.cuda.device_count() < local_size:
+        pytest.skip("requires peer-connected HCU devices")
+    from lightop.communication import TwoNodePrefillGather
+
+    assert TwoNodePrefillGather.is_available(), "LightOp must be built with RCCL"
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device)
+    try:
+        rank = dist.get_rank()
+        control = dist.new_group(backend="gloo")
+        gather = TwoNodePrefillGather(control, device, 4 << 20)
+        try:
+            for rows in (1, 16, 128, 512, 1024):
+                shard = torch.arange(rows * 1024, dtype=torch.int32, device=device)
+                shard = shard.view(rows, 1024).add_(rank * 2000000)
+                output = shard.new_empty((world * rows, 1024))
+                for interleave in (False, True):
+                    gathered = _gather(shard, world)
+                    expected = (
+                        torch.stack(gathered, dim=1).reshape_as(output)
+                        if interleave
+                        else torch.cat(gathered)
+                    )
+                    matched = torch.ones((), dtype=torch.bool, device=device)
+                    for _ in range(25):
+                        shard.add_(1)
+                        expected.add_(1)
+                        gather.gather(output, shard, interleave=interleave)
+                        matched.logical_and_((output == expected).all())
+                    assert matched.item(), (rank, rows, interleave)
+        finally:
+            dist.barrier(group=control)
+            gather.close()
+    finally:
+        dist.destroy_process_group()
