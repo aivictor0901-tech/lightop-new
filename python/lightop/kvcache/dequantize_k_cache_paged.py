@@ -118,7 +118,38 @@ def dequantize_k_cache_paged_hcu_counted(
     )
 
 
-__all__ = ["dsv4_dequantize_k_cache_paged_out", "dequantize_k_cache_paged_hcu_counted"]
+def dequantize_paged_kv_dedup_out(
+    pages: torch.Tensor,
+    indices: torch.Tensor,
+    owners: torch.Tensor,
+    out: torch.Tensor,
+    compact: torch.Tensor,
+) -> None:
+    """Gather unique physical KV slots and preserve each query's validity mask.
+
+    Pages are uint8 [P, 149760]. Each page has 256 rows of 448 E4M3FN
+    values and 64 BF16 values, followed by eight exponent bytes per row.
+    Seven exponents scale groups of 64 E4M3FN values. Indices and compact
+    are int32 [Q, 1, K] with 1 <= Q <= 80 and K in {128, 640, 1152, 2176}.
+    Encode causal and padding masks as -1 in indices before calling.
+
+    Supply int32 scratch owners [256 * P] and BF16 out [Q*K//128, 128, 1, 512].
+    Tensors must be contiguous on one device. Writable buffers must be disjoint.
+    Pages and out require 16-byte alignment. No initialization is needed.
+    Reuse scratch in stream order, including during graph replay.
+
+    Compact contains -1 for invalid slots and flattened row offsets into
+    out for valid ones. Duplicates share a row. The chosen owner may vary
+    between launches. Only rows referenced by compact are initialized.
+    """
+    lightop_native.dequantize_paged_kv_dedup_out(pages, indices, owners, out, compact)
+
+
+__all__ = [
+    "dsv4_dequantize_k_cache_paged_out",
+    "dequantize_k_cache_paged_hcu_counted",
+    "dequantize_paged_kv_dedup_out",
+]
 
 
 def dsv4_store_masked_fp8_rows(src, cache, slots, valid):

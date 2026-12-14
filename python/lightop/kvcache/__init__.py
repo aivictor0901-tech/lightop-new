@@ -67,6 +67,11 @@ __all__.append("dsv4_gather_upconvert_compact_k_cache_paged")
 # Native extensions predating these optional paged-cache operators still import.
 from .. import op as _native
 
+if hasattr(_native, "dequantize_paged_kv_dedup_out"):
+    from .dequantize_k_cache_paged import dequantize_paged_kv_dedup_out
+
+    __all__.append("dequantize_paged_kv_dedup_out")
+
 for _name in ("compact_page_writes", "append_paged_index_history", "gather_and_update_paged_history"):
     if hasattr(_native, _name):
         globals()[_name] = getattr(_native, _name)

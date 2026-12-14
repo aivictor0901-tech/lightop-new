@@ -214,6 +214,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
+#include "../kernels/kvcache/dequantize_paged_kv_dedup.h"
 #include "../kernels/communication/communication.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
@@ -2318,6 +2319,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
        py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),
        py::arg("ratio"), py::arg("window"), py::arg("ring"), py::arg("swa_offset"),
        py::arg("main_offset"), py::arg("scratch_offset"), py::arg("direct_ring"),
+ m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
+       "Dequantize each selected physical KV slot once and remap masked indices",
+       py::arg("pages"), py::arg("indices"), py::arg("owners"),
+       py::arg("out"), py::arg("compact"));
        py::arg("alignment") = 64);
  m.def("dsv4_dequantize_k_cache_paged_indices_out", &at::native::dsv4_dequantize_k_cache_paged_indices_out);
  m.def(
