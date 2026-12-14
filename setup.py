@@ -17,8 +17,9 @@ from packaging import version
 from get_version import get_version, get_dtk_version
 
 def _get_pytorch_version_int():
-    version=torch.__version__.split('.') # '2.9.0'
-    return int(version[0])*100+int(version[1])*10+int(version[2])
+    # Preserve the build's existing numeric scheme for local DTK/ROCm wheels.
+    release = version.parse(torch.__version__)
+    return release.major * 100 + release.minor * 10 + release.micro
 
 dtk_version = get_dtk_version(ROCM_HOME)
 torch_version = _get_pytorch_version_int()
@@ -564,7 +565,6 @@ def get_extensions():
         ('kernels/bmm_scale', '*.cu'),
         ('kernels/communication', '*.cu'),
         ('kernels/concat', '*.cu'),
-        ('kernels/communication', '*.cu'),
         ('kernels/cp_output', '*.cu'),
         ('kernels/gated_activation', '*.cu'),
         ('kernels/grid_sample', '*.cu'),
