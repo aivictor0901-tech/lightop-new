@@ -24,6 +24,7 @@ from .grouped import (
     m_grouped_w8a8_gemm_nt_masked,
     m_grouped_w8a8_gemm_nt_nopad_contig_asm,
 )
+from .packed import gemm_w8a8_packed, supports_gemm_w8a8_packed
 from .quantized import (
     awq_gemm_marlin_weight_repack,
     awq_marlin_repack,
@@ -33,6 +34,8 @@ from .quantized import (
     gemm_w4a16,
     gemm_w8a16_fp8,
     gemm_w8a8_asm,
+    gemm_w8a8_decode,
+    pack_w8a8_decode_weight,
     gemm_w8a8_smooth,
     gemm_w8a8_wgrad_asm,
     gemm_w8a8_xgrad_asm,
@@ -73,6 +76,10 @@ __all__ = [
     "gemm_w4a16",
     "gemm_w8a16_fp8",
     "gemm_w8a8_asm",
+    "gemm_w8a8_decode",
+    "gemm_w8a8_packed",
+    "supports_gemm_w8a8_packed",
+    "pack_w8a8_decode_weight",
     "gemm_w8a8_smooth",
     "gemm_w8a8_wgrad_asm",
     "gemm_w8a8_xgrad_asm",
