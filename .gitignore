@@ -40,6 +40,8 @@ run.sh
 test/**/*.json
 *.csv
 !configs/GEMM_Tunning/*_gemm.csv
+!configs/GEMM_Tunning/gfx936_80cu/x3_decode/lightop.csv
+!configs/GEMM_Tunning/gfx936_80cu/x3_decode/rocblas.csv
 
 # PyTorch hipify outputs generated while building migrated LMSlimQuant sources.
 csrc/lmslimquant_native/**/*.hip

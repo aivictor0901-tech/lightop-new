@@ -729,7 +729,8 @@ setup(
             "hsa/*/*",
             "hsa/*/*/*",
             "hsa/*/*/*/*",
-            "configs/*"
+            "configs/*",
+            "configs/GEMM_Tunning/*/*/*.csv",
         ]
     },
     ext_modules=get_extensions(),
