@@ -3,6 +3,11 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../include/gemm_w8a8_decode.h"
+#include "../include/gemm_w8a8_ffn.h"
+#include "../include/gemm_w8a8_kpart.h"
+#include "../include/gemm_w8a8_packed.h"
+#include "../include/gemm_nn.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -209,12 +214,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
 #include "../moe_gemm/w4a4/packed_gemm.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
+#include "../kernels/kvcache/dequantize_paged_kv_dedup.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
-#include "../kernels/kvcache/dequantize_paged_kv_dedup.h"
 #include "../kernels/communication/communication.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
@@ -2314,15 +2319,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("dsv4_pack_cp_kv_out", &at::native::dsv4_pack_cp_kv_out);
  m.def("dsv4_commit_cp_kv_out", &at::native::dsv4_commit_cp_kv_out);
  m.def("dsv4_scatter_cp_kv_out", &at::native::dsv4_scatter_cp_kv_out);
+ m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
+       "Dequantize each selected physical KV slot once and remap masked indices",
+       py::arg("pages"), py::arg("indices"), py::arg("owners"),
+       py::arg("out"), py::arg("compact"));
  m.def("dequantize_selected_attention_rows", &at::native::dequantize_selected_attention_rows,
        py::arg("buffer"), py::arg("positions"), py::arg("requests"), py::arg("prefixes"),
        py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),
        py::arg("ratio"), py::arg("window"), py::arg("ring"), py::arg("swa_offset"),
        py::arg("main_offset"), py::arg("scratch_offset"), py::arg("direct_ring"),
- m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
-       "Dequantize each selected physical KV slot once and remap masked indices",
-       py::arg("pages"), py::arg("indices"), py::arg("owners"),
-       py::arg("out"), py::arg("compact"));
        py::arg("alignment") = 64);
  m.def("dsv4_dequantize_k_cache_paged_indices_out", &at::native::dsv4_dequantize_k_cache_paged_indices_out);
  m.def(
@@ -2408,6 +2413,21 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
  m.def("ep_build_m_indices", &at::native::ep_build_m_indices,"ep_build_m_indices");
  m.def("ep_fused_fp8_quant_scatter", &at::native::ep_fused_fp8_quant_scatter,"ep_fused_fp8_quant_scatter");
  m.def("quantize_nope_fp8_rope_bf16_pack_store", &at::native::quantize_nope_fp8_rope_bf16_pack_store, "quantize_nope_fp8_rope_bf16_pack_store");
+  m.def("gemm_w8a8_decode", &lightop::w8_linear::gemm_w8a8_decode,
+        py::arg("x"), py::arg("packed"), py::arg("scale_x"), py::arg("scale_w"));
+  m.def("_gemm_nn_head", &lightop::nn_linear::project_head,
+        py::arg("x"), py::arg("weight"), py::arg("solution"), py::arg("trans"));
+  m.def("_gemm_nn_indexed", &lightop::nn_linear::project,
+        py::arg("x"), py::arg("weight"), py::arg("solution"));
+  m.def("_gemm_nn_ordered", &lightop::nn_linear::project_ordered,
+        py::arg("x"), py::arg("weight"), py::arg("solution"),
+        py::arg("partitions"), py::arg("reorder"));
+  m.def("_gemm_w8a8_kpart", &lightop::w8_kpart::gemm_w8a8_kpart,
+        py::arg("x"), py::arg("packed"), py::arg("sx"), py::arg("sw"), py::arg("policy"));
+  m.def("gemm_w8a8_packed", &lightop::w8_linear::gemm_w8a8_packed,
+        py::arg("x"), py::arg("weight"), py::arg("scale_x"), py::arg("scale_w"));
+  m.def("gemm_w8a8_ffn", &lightop::linear_int8::gemm_w8a8_ffn,
+        py::arg("x"), py::arg("packed"), py::arg("scale_x"), py::arg("scale_w"));
  m.def("fuse_mhc", &lightop::mhc::fuse_mhc,
         py::arg("x"), py::arg("residual"), py::arg("pre"), py::arg("post"), py::arg("comb"),
         py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"), py::arg("rmsnorm_weight"),
@@ -2541,6 +2561,18 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_dispatch_workspace_bytes", &lightop::communication::moe_int8_dispatch_workspace_bytes);
+  m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
+        py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
+        py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
+        py::arg("weights") = py::none(), py::arg("meta") = 0, py::arg("meta_bytes") = 0,
+        py::arg("workspace_bytes") = 0, py::arg("wave_prefix") = false);
+  m.def("moe_int8_combine_compact", &lightop::communication::moe_int8_combine_compact,
+        py::arg("peer_meta"), py::arg("peer_data"), py::arg("peer_epoch"), py::arg("meta"),
+        py::arg("data"), py::arg("epoch"), py::arg("down"), py::arg("src"), py::arg("ranges"),
+        py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("rank"), py::arg("capacity"),
+        py::arg("meta_bytes"), py::arg("data_bytes"), py::arg("epoch_bytes"),
+        py::arg("published") = false);
   m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
         py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
         py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
@@ -2566,18 +2598,6 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("nodes") = 2);
 #endif
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
-  m.def("moe_int8_dispatch_workspace_bytes", &lightop::communication::moe_int8_dispatch_workspace_bytes);
-  m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
-        py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
-        py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
-        py::arg("weights") = py::none(), py::arg("meta") = 0, py::arg("meta_bytes") = 0,
-        py::arg("workspace_bytes") = 0, py::arg("wave_prefix") = false);
-  m.def("moe_int8_combine_compact", &lightop::communication::moe_int8_combine_compact,
-        py::arg("peer_meta"), py::arg("peer_data"), py::arg("peer_epoch"), py::arg("meta"),
-        py::arg("data"), py::arg("epoch"), py::arg("down"), py::arg("src"), py::arg("ranges"),
-        py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("rank"), py::arg("capacity"),
-        py::arg("meta_bytes"), py::arg("data_bytes"), py::arg("epoch_bytes"),
-        py::arg("published") = false);
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,
         py::arg("cycle_leaders"), py::arg("rows"), py::arg("cp_size"));
