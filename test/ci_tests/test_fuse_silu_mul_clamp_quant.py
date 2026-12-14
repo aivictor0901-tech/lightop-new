@@ -158,6 +158,13 @@ def test_product_rounding_ep_matches_torch(hidden, expect_m, use_smooth):
         )
         for capacity in capacities for hint in range(1, 34)
     ] + [
+        (64, 1024, 2048, hint, True, torch.bfloat16, 4, None)
+        for hint in (*range(1, 9), 64)
+    ] + [
+        (64, 1024, 2048, 2, True, torch.bfloat16, 0, 2),  # flag unset
+        (64, 1024, 2048, 9, True, torch.bfloat16, 0, 9),
+        (64, 1024, 2048, 4, False, torch.bfloat16, 0, 4),
+        (64, 512, 2048, 8, True, torch.bfloat16, 0, 8),
         (48, 2048, 2304, 26, True, torch.bfloat16, 0, 26),
         (16, 2048, 2304, 34, True, torch.bfloat16, 0, 34),
         (48, 2048, 2304, 0, True, torch.bfloat16, 0, 16),
@@ -180,7 +187,7 @@ def test_product_rounding_ep_matches_torch(hidden, expect_m, use_smooth):
 )
 def test_gfx936_ep_compact_rows_match_fallback(
     experts, capacity, hidden, expect_m, round_silu, dtype, compact_waves,
-    fallback_grid_y, tmp_path,
+    fallback_grid_y, tmp_path, monkeypatch,
 ):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm device")
@@ -198,9 +205,9 @@ def test_gfx936_ep_compact_rows_match_fallback(
     )
     if compact_waves and expect_m == (25 if experts in (12, 24, 48) else 33):
         counts[experts // 2] = capacity
-    if compact_waves == 2 and expect_m == 1:
+    if compact_waves in (2, 4) and expect_m == 1:
         # An underestimated hint must still process multiple tasks per block.
-        # This exercises wave_max reuse across iterations of the 480-CTA grid.
+        # This exercises wave_max reuse across iterations of the grid-stride loop.
         counts[experts // 2] = capacity
         assert sum(counts) > 480
     for expert, count in enumerate(counts):
@@ -215,10 +222,15 @@ def test_gfx936_ep_compact_rows_match_fallback(
         (experts, capacity, 1), -1.0, device=x.device, dtype=torch.float32
     )
     q, scales = expected_q.clone(), expected_scales.clone()
-    # expect_m=0 selects the existing per-expert kernel on the same input.
+    flag = "LIGHTOP_SWIGLU_COMPACT_FOUR_WAVES"
+    monkeypatch.delenv(flag, raising=False)
+    # For H2048 compare against the default dispatch with the very same hint.
     fuse_silu_mul_clamp_quant_ep(
-        x, 10.0, mask, 0, expected_q, expected_scales, round_silu=round_silu
+        x, 10.0, mask, expect_m if hidden == 2048 else 0,
+        expected_q, expected_scales, round_silu=round_silu
     )
+    if not (hidden == 2048 and fallback_grid_y == 2):
+        monkeypatch.setenv(flag, "1")
     # Warm up outside profiling so only the dispatched operator is inspected.
     fuse_silu_mul_clamp_quant_ep(
         x, 10.0, mask, expect_m, q, scales, round_silu=round_silu
@@ -239,8 +251,8 @@ def test_gfx936_ep_compact_rows_match_fallback(
     assert len(kernels) == 1
     kernel = kernels[0]
     if compact_waves:
-        assert f"swiglu_compact_rows<{compact_waves}>" in kernel["name"]
-        assert kernel["args"]["grid"] == [480, 1, 1]
+        assert f"swiglu_compact_rows<{compact_waves}, {hidden}>" in kernel["name"]
+        assert kernel["args"]["grid"] == [320 if compact_waves == 4 else 480, 1, 1]
         assert kernel["args"]["block"] == (
             [128, 1, 1] if compact_waves == 2 else [256, 1, 1]
         )
@@ -250,7 +262,13 @@ def test_gfx936_ep_compact_rows_match_fallback(
     assert torch.equal(q, expected_q)
     assert torch.equal(scales, expected_scales)
 
-    if compact_waves == 2 and expect_m == 1:
+    if compact_waves == 4:
+        valid = torch.arange(capacity, device=x.device)[None, :] < mask[:, None]
+        _assert_quantized_close((q[valid], scales[valid]), _reference(x[valid], 10.0))
+        assert torch.all(q[~valid] == 99)
+        assert torch.all(scales[~valid] == -1.0)
+
+    if compact_waves in (2, 4) and expect_m == 1:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             fuse_silu_mul_clamp_quant_ep(
