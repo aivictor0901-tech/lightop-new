@@ -389,9 +389,11 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
                 "Invalid INT8 combine receive buffers");
     const auto tokens = output.size(0);
     const auto hidden = output.size(1);
+    // Compact EP8 sends one scale per 4096-element row. The generic sender
+    // retains its original per-token width and its groupwise fallback.
     TORCH_CHECK(local_address > 0 && local_address % 4 == 0 && cap > 0 && cap <= 65535 &&
                     tokens <= cap && hidden > 0 && hidden % kGroup == 0 &&
-                    (!per_token || hidden == kRowHidden) &&
+                    (!per_token || hidden == kRowHidden || hidden == 4096) &&
                     hidden <= std::numeric_limits<int>::max() && experts_per_rank > 0 &&
                     experts_per_rank <= std::numeric_limits<int>::max() && topk > 0 &&
                     topk <= kWave && ids.numel() >= tokens * topk && receive_block > 0 &&
