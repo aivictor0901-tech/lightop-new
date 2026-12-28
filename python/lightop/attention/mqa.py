@@ -133,6 +133,9 @@ def paged_mqa_logits(
 ):
     """Select paged-MQA backend in LightOp, without changing SGLang.
 
+    For six-row MXFP4 verify pass q=(packed_q, q_sf). See paged_mqa_logits_fp4
+    for the fused page layout. This path always masks the tail with -inf.
+
     FP8 verify (gfx938/gfx946): contiguous E4M3FN Q [B,6,64,128],
     uint8 cache [P,64,1,132] (8192 key bytes then 64 float scales per page),
     FP32 weights [6B,64], int32 visible lengths [6B] in [0,65600],
@@ -145,6 +148,11 @@ def paged_mqa_logits(
     LIGHTOP_PAGED_MQA_LOGITS_GROUP_SIZE to 1..5 (default 1). Unsupported
     inputs use the original kernel.
     """
+    if isinstance(q, tuple):
+        if len(q) != 2 or q[0].ndim != 4 or q[0].shape[1] != 6 or is_prefill:
+            raise ValueError("MXFP4 verify expects (q [B,6,64,64], q_sf) in decode mode")
+        return paged_mqa_logits_fp4(q[0], q[1], fused_kv_cache, weights, context_lens,
+                                    block_table, schedule_meta, max_context_len)
     backend = os.getenv("LIGHTOP_PAGED_MQA_LOGITS_BACKEND", "0")
     if backend not in ("0", "1"):
         raise ValueError("LIGHTOP_PAGED_MQA_LOGITS_BACKEND must be 0 or 1")
@@ -168,7 +176,18 @@ def paged_mqa_logits(
 def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
                          schedule_meta=None, max_context_len=None,
                          table_block_size=64, out=None, rows_per_request=1):
-    """DeepGEMM `fp8_fp4_paged_mqa_logits` with clean_logits false, on HCU.
+    """Paged MXFP4 logits on HCU.
+
+    Six-row verify uses packed E2M1 q [B,6,64,64] (low nibble first),
+    q_sf [B,6,64,2] int16 or [B,6,64] int32 (four UE8M0 bytes in
+    channel order, one per 32 values), BF16 weights [6B,64], independent
+    int32 lengths [6B] and a shared int32 table [B,pages_per_request].
+    Each uint8 [64,1,68] page holds 4096 payload bytes then 256 scale bytes.
+    No schedule is needed. Returns BF16 [6B,max_context_len] with -inf
+    beyond each length and zero for visible slots with invalid page IDs.
+    Dots and weighted ReLU head sums accumulate in FP32.
+
+    Single-row DeepGEMM layout (clean_logits false):
 
     q is packed E2M1 (int8/uint8) plus q_sf int32 UE8M0, laid out per head as
     [B,1,H,64] and [B,1,H]. kv_cache is the fused FP4 index-K pool

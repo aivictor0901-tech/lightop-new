@@ -18,7 +18,11 @@ inline constexpr int64_t kPagedMqaLogitsFp4PairMinRequests = 8;
 /// the grid path above this bound.
 inline constexpr int64_t kPagedMqaLogitsFp4MaxScheduleRows = 16384;
 
-/// \brief DeepGEMM fp8_fp4_paged_mqa_logits contract (clean_logits = false) on HCU.
+/// \brief Paged MXFP4 logits. For six-row verify use q [B,6,64,64], q_sf
+///        int16 [B,6,64,2] or int32 [B,6,64], BF16 weights [6B,64], int32
+///        lengths [6B] and one dense table per request. The BF16 output is
+///        [6B,max_context_len] with -inf outside the visible prefix.
+///        The single-row DeepGEMM contract (clean_logits = false) follows.
 /// \param q [B,1,H,64] packed E2M1 (int8/uint8), H in {16,32,64}
 /// \param q_sf [B,1,H] int32, four packed UE8M0 per-32 scales per head
 /// \param kv_cache [pages,64,1,68] uint8 fused index-K pool, 16-byte aligned pages

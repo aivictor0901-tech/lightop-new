@@ -5,7 +5,8 @@
 
 # Bumped when the paged_mqa_logits_fp4 signature changes; consumers feature-detect
 # on it because an installed extension may predate the current ABI.
-PAGED_MQA_LOGITS_FP4_ABI = 3
+# Version 4 also accepts six-row H64 MXFP4 verify with BF16 weights/output.
+PAGED_MQA_LOGITS_FP4_ABI = 4
 
 from ..minimax_qk_norm_rope import minimax_qk_norm_rope, supports_minimax_qk_norm_rope
 

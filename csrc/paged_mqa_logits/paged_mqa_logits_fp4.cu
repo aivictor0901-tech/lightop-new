@@ -58,6 +58,7 @@
 #include "hcu_fp4.h"
 #include "hcu_mmac.h"
 #include "paged_mqa_logits_fp4.h"
+#include <ATen/MemoryOverlap.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
@@ -1014,6 +1015,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
 }
 
 #include "request_pipeline.h"
+#include "paged_mqa_verify_fp4.hpp"
 
 // First row of route `r`, and its row count: one row per route unpaired, else
 // up to two rows of one request, ceil(n / 2) routes per request of n rows.
@@ -1200,16 +1202,15 @@ static torch::Tensor paged_mqa_logits_fp4_impl(
     int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request,
     const Fp4RequestPlan* request_plan) {
     TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
-    TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
-                "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
+    const bool verify = q.dim() == 4 && q.size(1) == verify_fp4::Rows;
+    TORCH_CHECK(verify || (q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
+                "paged_mqa_logits_fp4: expected [B,6,64,64], [B,1,H,64] or [B,H,64] packed E2M1");
     TORCH_CHECK(q.scalar_type() == at::kChar || q.scalar_type() == at::kByte,
                 "paged_mqa_logits_fp4: q must be int8/uint8 packed E2M1");
     TORCH_CHECK(q.is_contiguous() && q.size(-1) == 64, "paged_mqa_logits_fp4: q must be contiguous with 64 bytes per head");
     const int64_t batch = q.size(0), heads = q.size(-2);
     TORCH_CHECK(heads == 16 || heads == 32 || heads == 64, "paged_mqa_logits_fp4: heads must be 16, 32 or 64, got ", heads);
     TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0, "paged_mqa_logits_fp4: q must be 16-byte aligned");
-    TORCH_CHECK(q_sf.device() == q.device() && q_sf.scalar_type() == at::kInt && q_sf.is_contiguous() &&
-                q_sf.numel() == batch * heads, "paged_mqa_logits_fp4: q_sf must be contiguous int32 [B,1,H]");
     TORCH_CHECK(kv_cache.device() == q.device() && kv_cache.scalar_type() == at::kByte,
                 "paged_mqa_logits_fp4: kv_cache must be uint8 on q device");
     if (kv_cache.dim() == 4) {
@@ -1223,6 +1224,15 @@ static torch::Tensor paged_mqa_logits_fp4_impl(
     const int64_t kv_page_stride = kv_cache.stride(0);
     TORCH_CHECK(kv_page_stride % 16 == 0 && reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
                 "paged_mqa_logits_fp4: kv_cache pages must be 16-byte aligned");
+    if (verify) {
+        TORCH_CHECK(!request_plan && !schedule_meta && table_block_size == 64 &&
+                    (rows_per_request == 1 || rows_per_request == verify_fp4::Rows),
+                    "FP4 verify requires dense 64-token pages and no schedule metadata");
+        return verify_fp4::launch(q, q_sf, kv_cache, weights, context_lens, block_table,
+                                  max_context_len, output);
+    }
+    TORCH_CHECK(q_sf.device() == q.device() && q_sf.scalar_type() == at::kInt && q_sf.is_contiguous() &&
+                q_sf.numel() == batch * heads, "paged_mqa_logits_fp4: q_sf must be contiguous int32 [B,1,H]");
     TORCH_CHECK(weights.device() == q.device() && weights.scalar_type() == at::kFloat && weights.dim() == 2 &&
                 weights.size(0) == batch && weights.size(1) == heads && weights.stride(1) == 1,
                 "paged_mqa_logits_fp4: weights must be FP32 [B,H] with contiguous heads");
