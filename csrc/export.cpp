@@ -173,6 +173,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #else
 #include <torch/extension.h>
 #include "kda/kda_ops.h"
+#include "mega_ihc/mega_ihc.h"
 #include "sparse_page_mqa/prefill_sparse_sort.h"
 #include "sparse_page_mqa/prefill_sparse_fusion.h"
 #include <ATen/ATen.h>
@@ -1907,6 +1908,13 @@ m.def(
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"),
        py::arg("cp_rank"), py::arg("out"));
  m.def("topk_ids_postprocess",&at::native::topk_ids_postprocess,"topk_ids_postprocess");
+ m.def("mega_ihc", &lightop::ihc::mega_ihc,
+       py::arg("x"), py::arg("residual"), py::arg("post"), py::arg("weight"),
+       py::arg("scale"), py::arg("base"), py::arg("rms_weight"),
+       py::arg("shared") = py::none(), py::arg("alpha") = 1.0,
+       py::arg("soft_clamp") = false, py::arg("rms_eps") = 1e-6,
+       py::arg("hc_eps") = 1e-6, py::arg("post_mult") = 2.0,
+       py::arg("norm_eps") = 1e-6);
  m.def("hc_mix_stats_sinkhorn_bf16x3", &at::native::hc_mix_stats_sinkhorn_bf16x3,
        py::arg("x"), py::arg("weight_parts"), py::arg("scale"), py::arg("base"),
        py::arg("sinkhorn_iters"), py::arg("rms_eps"), py::arg("hc_eps"), py::arg("hc_mult")=4);
